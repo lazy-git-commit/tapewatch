@@ -101,6 +101,10 @@ def _reset_process_level_state():
     # MFE/MAE excursion cache (v21.10)
     pm._excursion_seen.clear()
 
+    # Not-owned sell pause (v22.4) — a trade id paused by one test would be
+    # skipped by every later test that drives monitor_positions() with it.
+    pm._sell_paused_until.clear()
+
     # Claude empty-batch streak + cooldown (v21.13) — a streak left by one test
     # would push an unrelated later test into a cooldown it never triggered.
     import news.fetcher as nf

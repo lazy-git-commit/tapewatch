@@ -91,7 +91,7 @@ from market.sessions import (
 )
 from trading.executor import (
     sell, get_order_status, cancel_order, _fetch_fill, _parse_fill,
-    get_broker_positions, place_stop_loss,
+    get_broker_positions, place_stop_loss, find_sell_fill,
 )
 from storage.database import (
     get_open_trades, close_trade, set_tp_order_id, set_stop_order_id,
@@ -117,6 +117,27 @@ _LONDON = pytz.timezone("Europe/London")
 # successful sell or when the position closes.
 _SELL_ESCALATE_AFTER = 3
 _sell_fail_counts: dict[int, int] = {}  # trade_id → consecutive failed sell attempts
+
+# ── Already-sold positions (v22.4) ────────────────────────────────────────────
+# Trade #89 (LEU, 2026-12-07): the resting stop FILLED, but the fill had not
+# reached the demo account's order history within _fetch_fill's 30 seconds,
+# so the stop was read as expired and the trade fell back to polled exits.
+# Every polled sell since was refused `selling-equity-not-owned` — a limit
+# POST and a market POST every 5s, ~11,500 order requests per trading day for
+# twelve days — and reconciliation could only alert (`phantom_position`).
+# Two guards now: a vanished stop with no visible fill is checked against the
+# broker's holdings before anything reverts (_handle_gone_resting_order), and
+# a "not owned" refusal closes the trade from order history when the broker
+# confirms we are flat (_resolve_not_owned). When the fill still cannot be
+# found, sells for that trade pause for _NOT_OWNED_PAUSE_SECONDS instead of
+# retrying every cycle; the phantom alert keeps a human informed meanwhile.
+_NOT_OWNED_PAUSE_SECONDS = 600.0
+_sell_paused_until: dict[int, float] = {}  # trade_id → monotonic resume time
+
+# Outcomes of _handle_gone_resting_order.
+GONE_CLOSED = "closed"        # it filled; the trade is closed
+GONE_REVERTED = "reverted"    # it expired/cancelled; position still held → polled exits
+GONE_UNKNOWN = "unknown"      # cannot tell yet; keep the order id, presume it live
 
 # ── Breakeven ratchet state (v20, persisted v20.1) ──────────────────────────
 # The armed flag lives ON the trade row (trades.ratchet_armed), not in memory:
@@ -295,7 +316,9 @@ def _log_holding(
     cycle — see the _last_price_log comment above for why this exists.
     """
     now = _time.monotonic()
-    due = now - _last_price_log.get(trade_id, 0.0) >= _PRICE_LOG_EVERY_SECONDS
+    # -inf, not 0.0: monotonic() counts from boot, so a 0.0 default made the
+    # FIRST holding log silent for the first minute after a host restart.
+    due = now - _last_price_log.get(trade_id, float("-inf")) >= _PRICE_LOG_EVERY_SECONDS
     if due:
         _last_price_log[trade_id] = now
     (logger.info if due else logger.debug)(
@@ -430,7 +453,8 @@ def _clear_resting(trade: dict, kind: str) -> None:
     trade["stop_order_id" if kind == "stop" else "tp_order_id"] = None
 
 
-def _close_as_resting_fill(trade: dict, order_id: str, kind: str, fill: dict | None = None) -> None:
+def _close_as_resting_fill(trade: dict, order_id: str, kind: str, fill: dict | None = None,
+                           fetch: bool = True) -> None:
     """
     The resting order filled at the broker — record the close with real fill
     data. Fallback price when fill detail is unavailable: the order's own
@@ -438,7 +462,7 @@ def _close_as_resting_fill(trade: dict, order_id: str, kind: str, fill: dict | N
     their price); for a stop-market it is an ESTIMATE (stops can fill below
     their trigger) — logged as such.
     """
-    if fill is None:
+    if fill is None and fetch:
         fill = _fetch_fill(order_id)
     filled_price, net_gbp, fx_rate, fees_gbp = _parse_fill(fill)
     if kind == "tp":
@@ -465,34 +489,138 @@ def _close_as_resting_fill(trade: dict, order_id: str, kind: str, fill: dict | N
         sell_order_id=order_id,
         sell_net_gbp=net_gbp, sell_fx_rate=fx_rate, sell_fees_gbp=fees_gbp,
     )
-    _sell_fail_counts.pop(trade["id"], None)
-    _last_status_check.pop(trade["id"], None)
-    _last_price_log.pop(trade["id"], None)
+    _forget_trade(trade["id"])
 
 
-def _handle_gone_resting_order(trade: dict, order_id: str, kind: str) -> bool:
+def _forget_trade(trade_id: int) -> None:
+    """Drop every per-trade cache entry once the trade is closed."""
+    _sell_fail_counts.pop(trade_id, None)
+    _last_status_check.pop(trade_id, None)
+    _last_price_log.pop(trade_id, None)
+    _sell_paused_until.pop(trade_id, None)
+
+
+def _broker_holds(ticker: str) -> bool | None:
+    """True/False from a successful portfolio read; None when it failed."""
+    positions = get_broker_positions()
+    if positions is None:
+        return None
+    return positions.get(ticker, 0.0) > 1e-9
+
+
+def _handle_gone_resting_order(trade: dict, order_id: str, kind: str) -> str:
     """
     Resolve a resting order that disappeared from the pending-order endpoint.
 
     T212 returns 404 for orders that are no longer live. That is usually a
-    fill, but DAY orders can also expire/cancel. We only close the DB trade
-    when fill detail exists; otherwise we clear the stale order id and let
-    the normal polled exits manage the still-open position.
+    fill, but DAY orders can also expire/cancel, so the trade is closed only
+    on evidence:
+      * fill detail found                 → closed with it (GONE_CLOSED)
+      * no fill, but the broker holds none → it filled and the history is
+        lagging (v22.4, trade #89): closed from a ticker-filtered history
+        lookup, else at the stop's own price as an estimate (GONE_CLOSED)
+      * no fill, shares still held        → expired/cancelled: the stale id is
+        cleared and polled exits take over (GONE_REVERTED)
+      * no fill, holdings unreadable      → nothing is decided: the order id is
+        kept, the order is presumed live — the same safe assumption as an
+        unknown status — and the next status check tries again (GONE_UNKNOWN)
 
-    Returns True when the trade was closed, False when monitoring should
-    continue without a resting order.
+    Before v22.4 the last three were one case, "reverted", which is how a
+    filled stop became twelve days of sells into a position we no longer had.
     """
     fill = _fetch_fill(order_id)
     if fill:
         _close_as_resting_fill(trade, order_id, kind, fill=fill)
-        return True
+        return GONE_CLOSED
+
+    holds = _broker_holds(trade["ticker"])
+    if holds is None:
+        logger.warning(
+            "Monitor [%s] trade=%d: resting %s order %s is gone, no fill found yet, "
+            "and the broker portfolio could not be read — presuming the order "
+            "live and re-checking next cycle",
+            trade["ticker"], trade["id"], kind, order_id,
+        )
+        return GONE_UNKNOWN
+    if not holds:
+        hit = find_sell_fill(trade["ticker"], _parse_utc(trade["buy_time"]), order_id=order_id)
+        logger.warning(
+            "Monitor [%s] trade=%d: resting %s order %s is gone and the broker holds "
+            "no shares — it FILLED (order history lagging); closing%s",
+            trade["ticker"], trade["id"], kind, order_id,
+            " from the history fill" if hit else " at the order's own price (estimate)",
+        )
+        _close_as_resting_fill(
+            trade, (hit or {}).get("order_id") or order_id, kind,
+            fill=(hit or {}).get("fill"), fetch=False,
+        )
+        return GONE_CLOSED
     logger.warning(
-        "Monitor [%s] trade=%d: resting %s order %s is gone but no fill was found — "
-        "treating it as expired/cancelled and reverting to polled exits",
+        "Monitor [%s] trade=%d: resting %s order %s is gone, no fill was found and "
+        "the shares are still held — treating it as expired/cancelled and "
+        "reverting to polled exits",
         trade["ticker"], trade["id"], kind, order_id,
     )
     _clear_resting(trade, kind)
-    return False
+    return GONE_REVERTED
+
+
+def _resolve_not_owned(trade: dict, reason: str) -> bool:
+    """
+    A sell was refused `selling-equity-not-owned`. Returns True when the trade
+    was closed.
+
+    The broker is asked first: a refusal with the shares still showing is a
+    contradiction a human should see, not evidence of a sale. When it confirms
+    we are flat, the exit is taken from order history — the first filled sell
+    since the buy — and recorded under that order's own nature (a STOP order is
+    a stop_loss, whatever the monitor was trying to do). With no fill to be
+    found the trade stays open, so nothing is booked at an invented price, and
+    sells for it pause for _NOT_OWNED_PAUSE_SECONDS: the refusal will repeat,
+    and repeating it every 5s is the incident this exists to end.
+    """
+    trade_id, ticker = trade["id"], trade["ticker"]
+    holds = _broker_holds(ticker)
+    if holds is not False:
+        logger.error(
+            "Monitor [%s] trade=%d: sell refused as not owned, but the broker "
+            "portfolio %s — not closing; pausing sells for %.0f min",
+            ticker, trade_id,
+            "still shows the position" if holds else "could not be read",
+            _NOT_OWNED_PAUSE_SECONDS / 60,
+        )
+        _sell_paused_until[trade_id] = _time.monotonic() + _NOT_OWNED_PAUSE_SECONDS
+        return False
+
+    hit = find_sell_fill(ticker, _parse_utc(trade["buy_time"]))
+    filled_price = net_gbp = fx_rate = fees_gbp = None
+    if hit:
+        filled_price, net_gbp, fx_rate, fees_gbp = _parse_fill(hit["fill"])
+    if filled_price is None:
+        logger.error(
+            "Monitor [%s] trade=%d: the broker holds no shares but no sell fill "
+            "is in the order history yet — leaving the trade open and pausing "
+            "sells for %.0f min (reconciliation reports it as a phantom)",
+            ticker, trade_id, _NOT_OWNED_PAUSE_SECONDS / 60,
+        )
+        _sell_paused_until[trade_id] = _time.monotonic() + _NOT_OWNED_PAUSE_SECONDS
+        return False
+
+    close_reason = "stop_loss" if "STOP" in hit["type"].upper() else "closed_at_broker"
+    logger.warning(
+        "Monitor [%s] trade=%d: already sold at the broker (order %s, %s @ $%.4f) — "
+        "closing the trade as %s (the monitor wanted %s)",
+        ticker, trade_id, hit["order_id"], hit["type"] or "?", filled_price,
+        close_reason, reason,
+    )
+    _record_exit_excursion(trade, filled_price)
+    close_trade(
+        trade_id, filled_price, close_reason,
+        sell_order_id=hit["order_id"] or None,
+        sell_net_gbp=net_gbp, sell_fx_rate=fx_rate, sell_fees_gbp=fees_gbp,
+    )
+    _forget_trade(trade_id)
+    return True
 
 
 def _cancel_resting_before_sell(trade: dict) -> bool:
@@ -521,9 +649,8 @@ def _cancel_resting_before_sell(trade: dict) -> bool:
         _close_as_resting_fill(trade, order_id, kind)
         return False
     if status == "GONE":
-        if _handle_gone_resting_order(trade, order_id, kind):
-            return False
-        return True  # expired, not filled — safe to sell
+        # Only a confirmed expiry (shares still held) makes a sell safe.
+        return _handle_gone_resting_order(trade, order_id, kind) == GONE_REVERTED
     # Unknown state (network error): do NOT sell — the resting order may
     # still be live and a second sell would double-exit. Retry next cycle.
     logger.warning(
@@ -592,8 +719,8 @@ def _maybe_ratchet_stop(
                 _close_as_resting_fill(trade, old_order_id, "stop")
                 return
             if status == "GONE":
-                if _handle_gone_resting_order(trade, old_order_id, "stop"):
-                    return  # filled → trade closed
+                if _handle_gone_resting_order(trade, old_order_id, "stop") != GONE_REVERTED:
+                    return  # filled → closed, or undecided → retry next cycle
                 # expired/cancelled — id cleared; fall through and place fresh.
             else:
                 logger.warning(
@@ -830,6 +957,14 @@ def monitor_positions() -> None:
         quantity = trade["quantity"]
         buy_price = trade["buy_price"]
 
+        # v22.4: a trade whose sell was refused as "not owned" and could not be
+        # resolved from history rests here instead of re-posting every cycle.
+        paused_until = _sell_paused_until.get(trade_id)
+        if paused_until is not None:
+            if _time.monotonic() < paused_until:
+                continue
+            _sell_paused_until.pop(trade_id, None)
+
         # ── 1. Resting-order bookkeeping (stop for v20 trades, TP legacy) ────
         # Status checks are throttled to _STATUS_CHECK_EVERY_SECONDS: between
         # checks the order is presumed live (same safe assumption as the
@@ -863,8 +998,13 @@ def monitor_positions() -> None:
                 # Disappeared is not automatically filled; verify fill detail
                 # before closing the DB trade.
                 try:
-                    if _handle_gone_resting_order(trade, order_id, kind):
+                    outcome = _handle_gone_resting_order(trade, order_id, kind)
+                    if outcome == GONE_CLOSED:
                         continue
+                    if outcome == GONE_UNKNOWN:
+                        # Undecided: presume the order live, like status=None.
+                        has_resting_stop = kind == "stop"
+                        has_resting_tp = kind == "tp"
                 except Exception as exc:
                     logger.error(
                         "monitor_positions: failed to resolve gone %s order for trade %d (%s): %s",
@@ -962,9 +1102,7 @@ def monitor_positions() -> None:
             continue
 
         if result.success:
-            _sell_fail_counts.pop(trade_id, None)
-            _last_status_check.pop(trade_id, None)
-            _last_price_log.pop(trade_id, None)
+            _forget_trade(trade_id)
             _record_exit_excursion(trade, result.price)
             try:
                 close_trade(
@@ -980,6 +1118,17 @@ def monitor_positions() -> None:
                     "after successful sell — trade may appear open in DB: %s",
                     trade_id, ticker, exc, exc_info=True,
                 )
+        elif getattr(result, "not_owned", False) is True:
+            # v22.4: refused because we hold none — never a retry-and-escalate
+            # case. Resolve from the broker's own records, or pause.
+            try:
+                _resolve_not_owned(trade, reason)
+            except Exception as exc:
+                logger.error(
+                    "monitor_positions: could not resolve not-owned sell for trade %d (%s): %s",
+                    trade_id, ticker, exc, exc_info=True,
+                )
+                _sell_paused_until[trade_id] = _time.monotonic() + _NOT_OWNED_PAUSE_SECONDS
         else:
             # Unfilled bounded-limit sells land here by design — the next
             # cycle retries at the then-current price, and repeated

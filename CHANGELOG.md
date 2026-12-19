@@ -7,6 +7,64 @@ Format: `## v<N> — YYYY-MM-DD`
 
 ---
 
+## v22.4 — unreleased (a filled stop must never become a stream of sells into nothing)
+
+**The incident.** Trade #89 (LEU) was bought 2026-12-07 at 09:36 ET and its
+resting stop filled about 50 seconds later. The monitor saw the stop leave the
+pending book, looked for the fill in order history for 30 seconds, found
+nothing — the demo account's history lags fills — and concluded the stop had
+expired. It cleared the stop and fell back to polled exits for a position that
+no longer existed. From then on every polled sell was refused
+`selling-equity-not-owned`, and `sell()` answered each refusal with a second,
+market order: **about 11,500 refused order requests per trading day, roughly
+120,000 over twelve days**, still running when found. Reconciliation correctly
+reported `phantom_position` (critical) every day, but it alerts and never
+closes. LEU's real exit is missing from the P&L (about −2.5%).
+
+**Fixes.**
+- `sell()` recognises the refusal (`OrderResult.not_owned`) and does not fall
+  back to a market order — the second order could only fail the same way.
+- `executor.find_sell_fill(ticker, since)` — one request to the order history
+  filtered to the ticker, returning the first filled sell since the buy. The
+  account-wide `limit=50` scan inside a 30-second window is what missed #89.
+- **A vanished stop with no visible fill now asks the broker before reverting.**
+  Flat → it filled: closed from the history (or at the stop price as a logged
+  estimate). Still held → it expired: polled exits, as before. Portfolio
+  unreadable → nothing decided; the stop is presumed live, the same safe
+  assumption as an unknown order status. `_handle_gone_resting_order` returns
+  `closed` / `reverted` / `unknown` instead of a bool, and all three callers
+  (monitor loop, pre-sell cancel, ratchet) only treat a confirmed expiry as
+  permission to sell or re-place.
+- **A not-owned refusal closes the trade from the broker's own records** when
+  the broker confirms we are flat — a STOP order is booked as `stop_loss`,
+  anything else as the new `closed_at_broker`. It is never counted toward the
+  stuck-exit escalation. With no fill to be found nothing is booked at an
+  invented price, and sells for that trade pause for 10 minutes rather than
+  repeating every 5 seconds.
+- Trade #89 resolves itself on the first managed session after deploy, from its
+  real 12-07 stop fill. Its `max_adverse_pct` (−12.55%) stays wrong (widen-only
+  band, tracked for twelve days after the exit): exclude it from MFE/MAE work.
+
+Also: `_log_holding`'s throttle defaulted to `0.0` against `time.monotonic()`,
+which counts from boot, so the first holding log was silent for the first
+minute after a host restart. Defaulting to −∞ fixes that, and the two
+`TestPolledPriceObservability` tests that failed whenever the test VM had just
+booted.
+
+`tests/test_v22_4.py`, 32 tests, plus the four existing GONE-path tests updated
+to the three-state contract. **Mutation-tested: 21 mutations, 21 caught.** The
+first run caught 19: the pause-clearing test passed because an EXPIRED pause is
+popped anyway (it now uses a live one), and nothing covered a portfolio row with
+quantity 0.
+
+Not verified here: the live history payload. The parser accepts both T212
+shapes (`side: "SELL"` and a negative quantity), but no real history response
+was available while writing this. After deploy, confirm #89 closed as
+`stop_loss` near $82.79 and that the journal's `selling-equity-not-owned`
+lines stop.
+
+---
+
 ## v22.2 — unreleased (the classifier is told which company it is scoring)
 
 Four fixes from a review of the 51 demo trades taken 2026-08-20 → 11-20. None of

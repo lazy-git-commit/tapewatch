@@ -37,6 +37,8 @@ import time
 import requests
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from urllib.parse import quote
 from config.settings import cfg
 from market.twelvedata_bars import get_gbp_usd_rate
 
@@ -468,6 +470,84 @@ class OrderResult:
     # bad price is the feature, and abandoning the idea would throw away the
     # benefit. Always False on a market order.
     unfilled: bool = False
+    # v22.4: the broker refused the SELL because we hold none of the shares
+    # (`selling-equity-not-owned`). Not a transient failure — retrying cannot
+    # succeed — and the one case where the position is already gone. Callers
+    # must check the broker before recording anything.
+    not_owned: bool = False
+
+
+def _is_not_owned(exc: Exception) -> bool:
+    """True for T212's 400 `selling-equity-not-owned` rejection of a sell."""
+    if isinstance(exc, T212HTTPError) and exc.status_code != 400:
+        return False
+    text = "".join(ch for ch in str(exc).lower() if ch.isalnum())
+    return "sellingequitynotowned" in text
+
+
+def find_sell_fill(ticker: str, since: datetime, order_id: str | None = None) -> dict | None:
+    """
+    The first FILLED sell of `ticker` at or after `since`, from order history.
+
+    One request, no polling (v22.4). Returns {"order_id", "type", "fill"} or
+    None. When `order_id` is given and that order is in the history with a
+    fill, it wins regardless of time.
+
+    Exists because the monitor's other fill lookups scan the account-wide
+    `/equity/history/orders?limit=50` for a fixed 30 seconds right after the
+    order — and the demo account's history can lag a fill by longer than that.
+    Trade #89 (LEU, 2026-12-07) lost its stop fill that way, was treated as
+    still open, and the monitor then posted ~11,500 doomed sells a day for
+    twelve days. Filtering by ticker and asking again later, when the history
+    has caught up, finds the fill that the 30-second window missed.
+    """
+    try:
+        data = _get(f"/equity/history/orders?ticker={quote(ticker, safe='')}&limit=50")
+    except Exception as exc:
+        logger.warning("find_sell_fill(%s): history lookup failed: %s", ticker, exc)
+        return None
+    items = data.get("items", []) if isinstance(data, dict) else []
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    best = None
+    best_at = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        order = item.get("order") if isinstance(item.get("order"), dict) else item
+        fill = item.get("fill")
+        if not isinstance(fill, dict):
+            continue
+        oid = str(order.get("id") or item.get("id") or "")
+        hit = {"order_id": oid, "type": str(order.get("type") or ""), "fill": fill}
+        if order_id is not None and oid == str(order_id):
+            return hit
+        if str(order.get("ticker") or ticker) != ticker:
+            continue
+        side = str(order.get("side") or "").upper()
+        qty = order.get("quantity", fill.get("quantity"))
+        try:
+            negative = float(qty) < 0
+        except (TypeError, ValueError):
+            negative = False
+        if side != "SELL" and not negative:
+            continue
+        at = _parse_history_ts(fill.get("filledAt") or order.get("createdAt"))
+        if at is None or at < since:
+            continue
+        if best_at is None or at < best_at:
+            best, best_at = hit, at
+    return best
+
+
+def _parse_history_ts(value) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
 def _fetch_fill(order_id: str) -> dict | None:
@@ -1336,6 +1416,19 @@ def sell(
                         "slippage exits available in extended sessions",
                     )
             except Exception as limit_exc:
+                # v22.4: "you don't own this" is not a limit-order problem —
+                # a market order fails identically. Report it instead of
+                # spending a second doomed order request on it.
+                if _is_not_owned(limit_exc):
+                    logger.error(
+                        "SELL [%s] refused by the broker: no shares held "
+                        "(selling-equity-not-owned)", ticker,
+                    )
+                    return OrderResult(
+                        success=False, ticker=ticker, quantity=quantity,
+                        price=price, order_id=None, error=str(limit_exc),
+                        not_owned=True,
+                    )
                 # Limit rejected (precision, instrument restrictions, or the
                 # extendedHours flag on the limit endpoint) — fall back to
                 # market so the position is never stuck unmanaged.
@@ -1431,4 +1524,5 @@ def sell(
         return OrderResult(
             success=False, ticker=ticker, quantity=quantity,
             price=price, order_id=order_id, error=str(exc),
+            not_owned=_is_not_owned(exc),
         )

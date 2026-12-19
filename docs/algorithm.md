@@ -905,6 +905,41 @@ providers are doing. It exited at −2.29%; the position was −6.80% at the
 120-minute mark and −7.36% at the close. Feed-independence is not a bonus
 property of resting orders — for the loss side it is the point.
 
+### A filled stop that looks cancelled (v22.4)
+
+A resting stop that leaves the pending-order book (404) is usually a fill, but a
+DAY order can also expire, so the monitor only closes the trade on evidence. The
+evidence it used to require — fill detail in the order history within 30 seconds
+— is not reliable on the demo account, whose history can lag a fill by longer.
+**Trade #89 (LEU, 2026-12-07)** stopped out 50 seconds after entry; the fill was
+not in the history yet, the stop was read as expired, and polled exits took
+over a position that no longer existed. Every polled sell from then on was
+refused `selling-equity-not-owned` — a limit and a market order every 5 seconds,
+about **11,500 refused order requests per trading day for twelve days** — and
+reconciliation could only raise `phantom_position` (it never auto-closes).
+
+Now:
+
+| Stop vanished, no fill in history, and the broker… | Outcome |
+|---|---|
+| holds **no** shares | It filled. Closed from a **ticker-filtered** history lookup (`executor.find_sell_fill`), or at the stop price as a logged estimate if the history still lacks it |
+| still holds the shares | It expired. Polled exits take over (unchanged) |
+| portfolio unreadable | Nothing is decided: the order id is kept and the stop presumed live — the same safe assumption as an unknown order status — until the next check |
+
+And a sell refused as **not owned** is never retried as a market order and never
+escalates. The monitor asks the broker; if it confirms we are flat, the trade is
+closed from the first filled sell in that ticker's history since the buy (a STOP
+order is recorded as `stop_loss`, anything else as `closed_at_broker`). If no
+fill can be found, nothing is booked at an invented price and sells for that
+trade pause for 10 minutes instead of repeating every cycle; the phantom alert
+keeps a human informed.
+
+Trade #89 itself resolves on the first managed session after deploy: its
+time-stop fires, the sell is refused, the broker confirms it is flat, and the
+history supplies the 12-07 stop fill. ⚠️ Its `max_adverse_pct` (−12.55%) stays
+wrong — the monitor tracked LEU's price for twelve days after the exit, and the
+band is widen-only. Exclude #89 from excursion analysis.
+
 ### MFE / MAE — excursion instrumentation (v21.10, corrected v21.11)
 
 `trades.max_favorable_pct` / `max_adverse_pct` record the best and worst

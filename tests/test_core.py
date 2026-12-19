@@ -1427,7 +1427,7 @@ class TestGoneRestingOrderResolution:
     @patch("monitor.position_monitor.close_trade")
     @patch("monitor.position_monitor._fetch_fill")
     def test_gone_with_fill_closes_trade_as_tp(self, mock_fetch, mock_close, mock_set_tp):
-        """GONE + fill detail (legacy TP) → trade closed as take_profit, returns True."""
+        """GONE + fill detail (legacy TP) → trade closed as take_profit."""
         mock_fetch.return_value = {
             "price": "105.00",
             "walletImpact": {"netValue": "52.30", "fxRate": "1.25", "taxes": []},
@@ -1435,7 +1435,7 @@ class TestGoneRestingOrderResolution:
         from monitor.position_monitor import _handle_gone_resting_order
         trade = self._trade(kind="tp")
         result = _handle_gone_resting_order(trade, "order-99", "tp")
-        assert result is True
+        assert result == "closed"
         mock_close.assert_called_once()
         assert mock_close.call_args.args[2] == "take_profit"
         mock_set_tp.assert_not_called()
@@ -1444,7 +1444,7 @@ class TestGoneRestingOrderResolution:
     @patch("monitor.position_monitor.close_trade")
     @patch("monitor.position_monitor._fetch_fill")
     def test_gone_with_fill_closes_trade_as_stop(self, mock_fetch, mock_close, mock_set_stop):
-        """GONE + fill detail (v20 stop) → trade closed as stop_loss, returns True."""
+        """GONE + fill detail (v20 stop) → trade closed as stop_loss."""
         mock_fetch.return_value = {
             "price": "97.90",
             "walletImpact": {"netValue": "48.10", "fxRate": "1.25", "taxes": []},
@@ -1452,32 +1452,35 @@ class TestGoneRestingOrderResolution:
         from monitor.position_monitor import _handle_gone_resting_order
         trade = self._trade(kind="stop")
         result = _handle_gone_resting_order(trade, "order-99", "stop")
-        assert result is True
+        assert result == "closed"
         mock_close.assert_called_once()
         assert mock_close.call_args.args[2] == "stop_loss"
         mock_set_stop.assert_not_called()
 
+    @patch("monitor.position_monitor.get_broker_positions", return_value={"TEST_US_EQ": 10.0})
     @patch("monitor.position_monitor.set_tp_order_id")
     @patch("monitor.position_monitor.close_trade")
     @patch("monitor.position_monitor._fetch_fill", return_value=None)
-    def test_gone_without_fill_reverts_to_polled_exits(self, _mock_fetch, mock_close, mock_set_tp):
-        """GONE + no fill detail → stale order id cleared, trade stays open, returns False."""
+    def test_gone_without_fill_reverts_to_polled_exits(self, _mock_fetch, mock_close, mock_set_tp, _pos):
+        """GONE + no fill detail + shares still held (v22.4: the broker is asked)
+        → expired: stale order id cleared, trade stays open."""
         from monitor.position_monitor import _handle_gone_resting_order
         trade = self._trade(kind="tp")
         result = _handle_gone_resting_order(trade, "order-99", "tp")
-        assert result is False
+        assert result == "reverted"
         mock_close.assert_not_called()
         mock_set_tp.assert_called_once_with(42, None)
         assert trade["tp_order_id"] is None
 
+    @patch("monitor.position_monitor.get_broker_positions", return_value={"TEST_US_EQ": 10.0})
     @patch("monitor.position_monitor.set_stop_order_id")
     @patch("monitor.position_monitor.close_trade")
     @patch("monitor.position_monitor._fetch_fill", return_value=None)
-    def test_gone_stop_without_fill_reverts_to_polled_stop(self, _mock_fetch, mock_close, mock_set_stop):
+    def test_gone_stop_without_fill_reverts_to_polled_stop(self, _mock_fetch, mock_close, mock_set_stop, _pos):
         from monitor.position_monitor import _handle_gone_resting_order
         trade = self._trade(kind="stop")
         result = _handle_gone_resting_order(trade, "order-99", "stop")
-        assert result is False
+        assert result == "reverted"
         mock_close.assert_not_called()
         mock_set_stop.assert_called_once_with(42, None)
         assert trade["stop_order_id"] is None
