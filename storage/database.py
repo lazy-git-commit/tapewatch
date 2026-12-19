@@ -500,6 +500,29 @@ def init_db() -> None:
                 CREATE UNIQUE INDEX IF NOT EXISTS ux_system_events_type_day
                 ON system_events (event_type, event_day)
             """)
+
+            # v22.3 — when each news source FIRST delivered each article: the
+            # Alpaca push (`alpaca_ws`) and the Massive poll (`massive_rest`).
+            # This is the measurement that decides whether the push is worth
+            # keeping, so it is a real TIMESTAMPTZ (sub-second, arithmetic in
+            # SQL) rather than the London ISO text the older tables use. The
+            # two feeds may not share article ids, so url and title are stored
+            # for joining. One row per (article, source).
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS news_arrivals (
+                    article_id   TEXT        NOT NULL,
+                    source       TEXT        NOT NULL,
+                    url          TEXT,
+                    title        TEXT,
+                    published_at TIMESTAMPTZ,
+                    received_at  TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (article_id, source)
+                )
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_news_arrivals_received
+                ON news_arrivals (received_at)
+            """)
     logger.info("Database initialised at %s", cfg.db_url.split("@")[-1])
 
 
@@ -1434,6 +1457,11 @@ _CRITICAL_EVENT_TYPES = {
     # types above, each of which means the system has stopped working. It is
     # surfaced as a Grafana panel ("Prompt cache hit rate") instead. This
     # exclusion is a decision, not the v21.15.1 oversight repeating itself.
+    #
+    # Also NOT critical, for the same reason (v22.3): `alpaca_news_unavailable`
+    # (credentials/plan refused) and `alpaca_news_down` (not streaming for 10
+    # min). The Massive poll keeps running throughout, so a dead push stream
+    # costs a few seconds of latency and no coverage — not a trading outage.
 }
 
 
@@ -1509,6 +1537,32 @@ def save_qwen_scores(rows: list[dict], model: str) -> int:
     except Exception as exc:
         logger.debug("Could not save qwen_scores: %s", exc)
         return 0
+
+
+def save_news_arrivals(rows: list[dict]) -> int:
+    """
+    Persist first-sighting times per news source (v22.3). Returns rows inserted.
+
+    ON CONFLICT DO NOTHING: the first sighting is the measurement, so a later
+    duplicate (a restart re-seeing the same article) must never overwrite it.
+
+    Raises on a database error, unlike its best-effort siblings: the caller
+    keeps the rows and retries on the next flush, so a short outage loses
+    nothing.
+    """
+    if not rows:
+        return 0
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO news_arrivals
+                   (article_id, source, url, title, published_at, received_at)
+                   VALUES (%(article_id)s, %(source)s, %(url)s, %(title)s,
+                           %(published_at)s, %(received_at)s)
+                   ON CONFLICT (article_id, source) DO NOTHING""",
+                rows,
+            )
+            return cur.rowcount or 0
 
 
 def record_system_event(event_type: str, detail: str = "") -> None:

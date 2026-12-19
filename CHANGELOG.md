@@ -65,6 +65,71 @@ lines stop.
 
 ---
 
+## v22.3 — unreleased (news pushed over Alpaca's WebSocket, alongside the poll)
+
+**What.** `news/alpaca_stream.py` holds Alpaca's real-time news WebSocket open on
+a background thread. Benzinga items are converted to the Massive article shape,
+buffered for 15 minutes, merged into every `fetch_all_news()` after the REST
+results, and each one wakes the news cycle immediately instead of at the next
+10-second tick.
+
+**Why.** The poll is our latency: Benzinga timestamp → verdict measured p50 7.2s
+/ p90 11.2s over 30 days of regular-hours articles (n=1,975), ~5s of it waiting
+for the next poll. **This does not create an edge** — instant vs a 60-minute
+entry differs by 0.031pp/trade, and 83% of tradeable-class news since August was
+published pre-market. It removes the poll wait and, as importantly, measures
+whether a faster feed is worth paying for before anyone does.
+
+- **Benzinga only.** Alpaca's stream mixes providers (fiscal.ai, moomoo, …).
+  Everything but `source == "benzinga"` is dropped, so the input is unchanged —
+  widening it would be a strategy change.
+- **Scored once.** Alpaca's docs do not say its `id` is Benzinga's, so the feeds
+  may carry one story under two ids. `_scored_articles` also keeps each scored
+  article's URL and headline with its feed; an article from the OTHER feed that
+  matches either is skipped. REST wins a same-cycle tie. Same-feed articles are
+  still judged by id alone — the poll's own behaviour is unchanged.
+- **Wake through the scheduler.** `main.NewsCycleWaker` pulls the `news_cycle`
+  job's next run forward (`modify_job(next_run_time=now)`), so `max_instances=1`
+  still holds. A push during a running cycle is deferred to its end; a burst
+  costs one extra cycle. Running is counted from scheduler events, not flagged:
+  a short job's executed event can arrive before its submitted event, which
+  would stick a boolean at "running".
+- **Cannot take the service down.** Optional keys (`ALPACA_API_KEY`,
+  `ALPACA_API_SECRET`), not in `cfg.validate()`. Hostile frames are dropped;
+  drops reconnect with 1→60s backoff (reset by a session of ≥1 min); 406
+  connection-limit waits ≥30s; 402/409/410 or HTTP 401/403 back off 30 min and
+  record `alpaca_news_unavailable`; 10 min without streaming records
+  `alpaca_news_down`. Both are **warnings** — the poll keeps running, so a dead
+  stream costs latency, not coverage.
+- **Secret hygiene.** The auth frame carries the secret; websockets logs frames
+  and handshake headers at DEBUG, so its loggers are pinned at WARNING, and a
+  non-`wss://` URL is refused.
+- **Measured.** New table `news_arrivals` (first sighting per article per feed,
+  TIMESTAMPTZ) and `python -m analysis.news_latency`, which pairs the feeds on
+  id → URL → headline and reports the push's lead in regular hours.
+- Side benefit: while the push is up, a Massive outage no longer blinds the
+  pipeline.
+- `websockets==17.4` pinned (already installed as a yfinance dependency).
+
+Writing the tests caught one real bug before it shipped: the backoff was reset
+*after* the delay was chosen, so the drop that ended an hour-long session waited
+out the stale backoff instead of reconnecting after 1s.
+
+`tests/test_v22_3.py`, 88 tests. **Mutation-tested: 35 mutations, 35 caught.**
+The first run caught 32: one mutation's anchor matched nothing (a script
+error), and two were real gaps — the cross-feed rule leaking into same-feed
+dedup only shows up a cycle apart, and the per-feed delay figures had no
+regular-hours test.
+
+Not verified here: the live server. No Alpaca key exists
+outside GitHub secrets, so the handshake is tested against a scripted fake
+built from Alpaca's documented messages. After deploy, check the journal for
+"Alpaca news stream connected" and, within the first session, run
+`python -m analysis.news_latency --days 1`. A 409 means the account's plan lacks
+news.
+
+---
+
 ## v22.2 — unreleased (the classifier is told which company it is scoring)
 
 Four fixes from a review of the 51 demo trades taken 2026-08-20 → 11-20. None of
