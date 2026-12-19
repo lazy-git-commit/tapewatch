@@ -143,4 +143,11 @@ def _reset_process_level_state():
     import monitor.manual_positions as _mp
     _mp.reset_state()
 
+    # Alpaca push buffer + arrival log (v22.3). A pushed article left in the
+    # buffer by one test would be merged into the next test's fetch_all_news()
+    # and scored as if the REST feed had returned it.
+    import news.alpaca_stream as _as
+    _as.reset_state()
+    _as._stream = None
+
     yield

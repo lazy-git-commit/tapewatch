@@ -64,10 +64,14 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 import pytz
+from apscheduler.events import (
+    EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, EVENT_JOB_SUBMITTED,
+)
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -82,6 +86,7 @@ from storage.database import (
     record_system_event, get_loss_streak, get_drawdown_from_peak,
 )
 from news.fetcher import fetch_all_news, NewsItem
+from news import alpaca_stream
 from market.price_check import (
     confirm_price_signal, is_too_late_to_buy, PriceConfirmation,
     quote_feed_degraded,
@@ -1410,6 +1415,65 @@ def portfolio_snapshot() -> None:
         logger.error("portfolio_snapshot failed: %s", exc)
 
 
+class NewsCycleWaker:
+    """
+    Run the news cycle NOW when the Alpaca stream pushes an article (v22.3),
+    instead of waiting up to one interval for the next tick.
+
+    The cycle is never called directly from the stream thread: two concurrent
+    cycles would race the re-eval and retry queues (see setup_scheduler), so
+    the wake goes through the scheduler, which keeps max_instances=1 in force.
+    `modify_job(next_run_time=now)` pulls the next tick forward; the interval
+    then continues from there.
+
+    A wake while a cycle is RUNNING cannot pull anything forward — the
+    scheduler would refuse the overlapping run and log a warning — so it is
+    remembered instead and fired the moment that cycle finishes. A burst of
+    pushes during one cycle therefore costs one extra cycle, not one each.
+
+    Running is tracked from scheduler events as a COUNT, not a flag: the
+    executed event can be dispatched before the submitted event for a short
+    job (they come from different threads), and a boolean would then stick at
+    "running" and turn every later wake into a deferred one. Each submitted
+    run ends in exactly one of executed / error / missed (coalesce=True hands
+    the executor a single run time), so all three count as "finished".
+    """
+
+    def __init__(self, scheduler, job_id: str = "news_cycle"):
+        self._scheduler = scheduler
+        self._job_id = job_id
+        self._lock = threading.Lock()
+        self._running = 0
+        self._pending = False
+
+    def listener(self, event) -> None:
+        if getattr(event, "job_id", None) != self._job_id:
+            return
+        with self._lock:
+            if event.code == EVENT_JOB_SUBMITTED:
+                self._running += 1
+                return
+            self._running -= 1
+            fire = self._pending and self._running <= 0
+            if fire:
+                self._pending = False
+        if fire:
+            self._kick()
+
+    def wake(self, _article=None) -> None:
+        with self._lock:
+            if self._running > 0:
+                self._pending = True
+                return
+        self._kick()
+
+    def _kick(self) -> None:
+        try:
+            self._scheduler.modify_job(self._job_id, next_run_time=datetime.now(pytz.utc))
+        except Exception as exc:  # scheduler shutting down, job missing
+            logger.debug("news cycle wake failed: %s", exc)
+
+
 def setup_scheduler() -> BackgroundScheduler:
     """
     Build the scheduler with every job registered, and return it unstarted.
@@ -1441,6 +1505,15 @@ def setup_scheduler() -> BackgroundScheduler:
         misfire_grace_time=max(15, cfg.news_cycle_seconds // 2),
         max_instances=1,
         coalesce=True,
+    )
+
+    # v22.3: pushed news pulls the next news cycle forward (NewsCycleWaker).
+    # Registered unconditionally — with no stream nothing ever calls wake(),
+    # and the listener only counts.
+    scheduler.news_waker = NewsCycleWaker(scheduler)
+    scheduler.add_listener(
+        scheduler.news_waker.listener,
+        EVENT_JOB_SUBMITTED | EVENT_JOB_EXECUTED | EVENT_JOB_ERROR | EVENT_JOB_MISSED,
     )
 
     scheduler.add_job(
@@ -1554,6 +1627,8 @@ def main() -> None:
     news_cycle()
 
     _scheduler.start()
+    # v22.3: started after the scheduler so the first push can already wake it.
+    alpaca_stream.start(on_article=_scheduler.news_waker.wake)
     logger.info(
         "Scheduler running. News cycle every %ds (expected publication→fetch "
         "latency ~%.0fs), slow path every %ds, monitor every %ds. "
@@ -1566,6 +1641,7 @@ def main() -> None:
     # Keep the main thread alive; handle Ctrl+C gracefully
     def _shutdown(sig, frame):
         logger.info("Shutting down...")
+        alpaca_stream.stop()
         _scheduler.shutdown(wait=False)
         print("\n" + generate_report())
         sys.exit(0)

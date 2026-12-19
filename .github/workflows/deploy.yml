@@ -273,6 +273,11 @@ jobs:
           # would crash-loop the service.
           QWEN_API_KEY: ${{ secrets.QWEN_API_KEY }}
           QWEN_BASE_URL: ${{ secrets.QWEN_BASE_URL }}
+          # v22.3 — OPTIONAL. Alpaca's real-time news WebSocket pushes Benzinga
+          # articles alongside the Massive poll. Unset (or refused) means "poll
+          # only", never a startup failure — cfg.validate() must not require it.
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_API_SECRET: ${{ secrets.ALPACA_API_SECRET }}
           # v22 — OPTIONAL. Which hand-opened positions the manager protects.
           # A SECRET rather than a value in this file because this file is
           # public: what an operator holds is as private as the host it runs
@@ -314,6 +319,8 @@ jobs:
           ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
           QWEN_API_KEY=${QWEN_API_KEY}
           QWEN_BASE_URL=${QWEN_BASE_URL}
+          ALPACA_API_KEY=${ALPACA_API_KEY}
+          ALPACA_API_SECRET=${ALPACA_API_SECRET}
           DB_URL=${DB_URL}
           TRADING_MODE=demo
           # v22: the automated strategy may NEVER buy in the live account unless

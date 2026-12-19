@@ -60,6 +60,8 @@ import pytz
 from config.settings import cfg
 from storage.database import is_article_seen, save_sentiment_scores
 from news.shadow_classifier import shadow_score
+from news import alpaca_stream
+from news.alpaca_stream import SOURCE_MASSIVE, match_keys
 from trading.executor import instrument_name, resolve_t212_ticker, t212_to_symbol
 
 _LONDON = pytz.timezone("Europe/London")
@@ -81,23 +83,73 @@ _claude = anthropic.Anthropic(api_key=cfg.anthropic_api_key)
 # 60s interval (buy fills block the cycle up to 30s) — real catalysts lost
 # with no trace. Only articles that were successfully scored are added, so a
 # failed Claude batch is naturally refetched and retried next cycle.
-_scored_articles: dict = {"date": None, "ids": set()}
+#
+# v22.3 — "keys" maps each scored article's cross-feed identifiers (id, URL,
+# headline; see alpaca_stream.match_keys) to the feed that delivered it. The
+# Alpaca push and the Massive poll can carry the same story under different
+# ids, so an article is also skipped when ANOTHER feed already delivered a
+# story with the same URL or headline. Same-feed articles are judged by id
+# alone, exactly as before — the poll's own behaviour is unchanged.
+_scored_articles: dict = {"date": None, "ids": set(), "keys": {}}
 
 
-def _already_scored(article_id: str) -> bool:
+def _roll_scored_day() -> None:
     today = datetime.now(timezone.utc).date()
     if _scored_articles["date"] != today:
         _scored_articles["date"] = today
         _scored_articles["ids"] = set()
+        _scored_articles["keys"] = {}
+
+
+def _already_scored(article_id: str) -> bool:
+    _roll_scored_day()
     return article_id in _scored_articles["ids"]
 
 
 def _mark_scored(article_ids) -> None:
-    today = datetime.now(timezone.utc).date()
-    if _scored_articles["date"] != today:
-        _scored_articles["date"] = today
-        _scored_articles["ids"] = set()
+    _roll_scored_day()
     _scored_articles["ids"].update(article_ids)
+
+
+def _scored_by_other_feed(article: dict) -> bool:
+    """True when a different feed already delivered (and we scored) this story."""
+    _roll_scored_day()
+    keys = _scored_articles.setdefault("keys", {})
+    feed = article.get("_source", SOURCE_MASSIVE)
+    return any(keys.get(k, feed) != feed for k in match_keys(article))
+
+
+def _mark_scored_keys(articles) -> None:
+    _roll_scored_day()
+    keys = _scored_articles.setdefault("keys", {})
+    for article in articles:
+        feed = article.get("_source", SOURCE_MASSIVE)
+        for k in match_keys(article):
+            keys.setdefault(k, feed)
+
+
+def _merge_pushed(rest: list, pushed: list[dict]) -> tuple[list, int]:
+    """
+    REST results first, then pushed articles the REST response does not carry.
+
+    REST wins a tie on purpose: when both feeds have an article, the cycle
+    behaves exactly as it did before the push existed. Returns the merged list
+    and how many pushed articles were added.
+    """
+    taken: set[str] = set()
+    for a in rest:
+        if isinstance(a, dict):
+            taken |= match_keys(a)
+    merged = list(rest)
+    added = 0
+    for a in pushed:
+        keys = match_keys(a)
+        if keys & taken:
+            continue
+        taken |= keys
+        merged.append(a)
+        added += 1
+    return merged, added
 
 
 # ── Same-day same-ticker history (session-scoped, reset daily) ──────────────
@@ -1570,8 +1622,22 @@ def fetch_all_news(
       1. confidence — must be ≥ cfg.min_sentiment_confidence (1–10 scale)
       2. catalyst   — catalyst_type must be in cfg.tradeable_catalysts
       3. timing     — already_moved must be False
+
+    v22.3: articles PUSHED by the Alpaca stream within the lookback window are
+    merged in after the REST results (see _merge_pushed), so a story the poll
+    has not indexed yet is scored now instead of on a later cycle — and a
+    Massive outage no longer blinds the pipeline while the push is up.
     """
-    articles = _fetch(lookback_minutes)
+    rest = _fetch(lookback_minutes)
+    if not isinstance(rest, (list, tuple)):
+        rest = []   # a null/scalar `results` must not crash the merge below
+    alpaca_stream.note_rest_arrivals(rest)
+    articles, pushed_added = _merge_pushed(
+        rest, alpaca_stream.recent_articles(lookback_minutes * 60),
+    )
+    if pushed_added:
+        logger.debug("Alpaca push: %d article(s) not in the Massive response merged in",
+                     pushed_added)
     if not articles:
         return []
 
@@ -1591,6 +1657,9 @@ def fetch_all_news(
         # Already scored by Claude this session (wider freshness window means
         # the same article appears in several consecutive fetches).
         if _already_scored(article_id):
+            continue
+        # …or the other feed delivered the same story first (v22.3).
+        if _scored_by_other_feed(article):
             continue
 
         # Type guards: one non-string entry in one article's ticker list (ints,
@@ -1729,6 +1798,7 @@ def fetch_all_news(
     # Only successfully-scored ids enter the dedup set — a failed batch (Claude
     # outage/cooldown) leaves its articles eligible for refetch next cycle.
     _mark_scored(scores.keys())
+    _mark_scored_keys(a for a, _, aid in eligible if aid in scores)
 
     # ── Step 2b: persist EVERY score for the eval loop ────────────────────────
     # This is the feedback loop: without recording neutrals/negatives there is

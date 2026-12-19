@@ -1,5 +1,8 @@
 # News ingestion
 requests==2.34.2
+# Real-time news push (v22.3, news/alpaca_stream.py). Already installed as a
+# yfinance dependency; pinned here because the live news path now imports it.
+websockets==17.4
 
 # Sentiment classification.
 # PINNED BELOW 1.0.0 ON PURPOSE. anthropic 1.0.0 removed `temperature` from

@@ -392,6 +392,27 @@ WHERE q_cat IN ('fda_approval','guidance_raise')
 
 ---
 
+## `news_arrivals` (v22.3)
+
+When each news feed FIRST delivered each article — the measurement behind the
+Alpaca push. One row per `(article_id, source)`; written in batches by the
+stream thread with `ON CONFLICT DO NOTHING`, so a later sighting never
+overwrites the first. Rows are written only while the stream runs (the table
+exists to compare the two feeds). Read it with `python -m analysis.news_latency`.
+
+| Column | Type | Description |
+|---|---|---|
+| `article_id` | TEXT | The feed's own id (`benzinga_id` for Massive, `id` for Alpaca — not guaranteed to match; pair on `url`/`title` too). |
+| `source` | TEXT | `alpaca_ws` (push frame received) or `massive_rest` (the poll that first contained it returned — includes the poll wait). |
+| `url` | TEXT | As delivered. |
+| `title` | TEXT | First 300 characters. |
+| `published_at` | TIMESTAMPTZ | The vendor's publication timestamp. |
+| `received_at` | TIMESTAMPTZ | Our host clock at first sighting (sub-second). |
+
+PK `(article_id, source)`; index on `received_at`.
+
+---
+
 ## `system_events` (v17)
 
 Degradation and outage markers. The heartbeat catches a *dead* process, but the
@@ -408,7 +429,7 @@ automatically from `event_type`.
 | Column | Type | Description |
 |---|---|---|
 | `id` | SERIAL PK | Auto-incrementing primary key. |
-| `event_type` | TEXT | Machine-readable event key. Critical: `twelvedata_credits_exhausted`, `claude_billing_error`, `claude_auth_error`, `zero_trade_session` (v22.2: first day of a drought only — later days record the warning `zero_trade_session_ongoing`), `claude_truncated_batch` (v21.15 — our `max_tokens` cut the answer off; same operational state as a billing error and cannot self-heal without a code change). Warning: `claude_outage`, `claude_empty_batch` (v21.12), `twelvedata_prepost_unavailable` (v21.6), `finnhub_outage` (v21.10), `stale_quote_feed` (v21.10 — a provider serving a run of frozen quotes; fired for real on its first live day, 2026-07-31, four minutes before the NVT entry), `exit_stuck` (v19.2), `entry_slippage_high` (v21.13), `claude_cache_ineffective` (v21.16 — 25 consecutive Claude calls with zero cached tokens, i.e. `cache_control` is being silently ignored because the cached prefix fell below the model's 4096-token minimum. **Warning by design**: it is a cost regression, not a trading outage — nothing stops being scored and no trade is affected — so it must not page a human or dilute the critical set. Read it on the *Classifier Prompt Cache* panel). ⚠️ Severity comes from `_CRITICAL_EVENT_TYPES` in `storage/database.py`, and the documented Grafana alert queries `severity = 'critical'` — an event type omitted from that set is recorded but **never alerts**. |
+| `event_type` | TEXT | Machine-readable event key. Critical: `twelvedata_credits_exhausted`, `claude_billing_error`, `claude_auth_error`, `zero_trade_session` (v22.2: first day of a drought only — later days record the warning `zero_trade_session_ongoing`), `claude_truncated_batch` (v21.15 — our `max_tokens` cut the answer off; same operational state as a billing error and cannot self-heal without a code change). Warning: `claude_outage`, `claude_empty_batch` (v21.12), `twelvedata_prepost_unavailable` (v21.6), `finnhub_outage` (v21.10), `stale_quote_feed` (v21.10 — a provider serving a run of frozen quotes; fired for real on its first live day, 2026-07-31, four minutes before the NVT entry), `exit_stuck` (v19.2), `entry_slippage_high` (v21.13), `claude_cache_ineffective` (v21.16 — 25 consecutive Claude calls with zero cached tokens, i.e. `cache_control` is being silently ignored because the cached prefix fell below the model's 4096-token minimum. **Warning by design**: it is a cost regression, not a trading outage — nothing stops being scored and no trade is affected — so it must not page a human or dilute the critical set. Read it on the *Classifier Prompt Cache* panel), `alpaca_news_unavailable` / `alpaca_news_down` (v22.3 — the push stream was refused, or has not streamed for 10 min; warning by design because the Massive poll keeps running, so it costs latency, not coverage). ⚠️ Severity comes from `_CRITICAL_EVENT_TYPES` in `storage/database.py`, and the documented Grafana alert queries `severity = 'critical'` — an event type omitted from that set is recorded but **never alerts**. |
 | `severity` | TEXT | `"critical"` or `"warning"`. |
 | `detail` | TEXT | Human-readable context (e.g. credits used at exhaustion, drought session count). |
 | `created_at` | TIMESTAMPTZ | When the event was first recorded. |

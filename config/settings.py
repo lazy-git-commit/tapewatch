@@ -72,6 +72,17 @@ class Settings:
     qwen_base_url: str = field(default_factory=lambda: os.getenv("QWEN_BASE_URL", ""))
     qwen_model: str = field(default_factory=lambda: os.getenv("QWEN_MODEL", "qwen-flash"))
 
+    # Alpaca real-time news WebSocket (v22.3) — OPTIONAL, and like Qwen absent
+    # from validate()'s required list. Benzinga articles are PUSHED alongside
+    # the Massive REST poll, cutting the ~5s average wait for the next poll.
+    # The poll keeps running either way, so an unset or refused key costs
+    # latency, never coverage — it must never be able to stop the service
+    # starting. Both values must be set for the stream to start.
+    alpaca_api_key: str = field(default_factory=lambda: os.getenv("ALPACA_API_KEY", "").strip())
+    alpaca_api_secret: str = field(default_factory=lambda: os.getenv("ALPACA_API_SECRET", "").strip())
+    alpaca_news_url: str = field(default_factory=lambda: os.getenv(
+        "ALPACA_NEWS_URL", "wss://stream.data.alpaca.markets/v1beta1/news").strip())
+
     # ── Trading Mode ──────────────────────────────────────────────────────────
     trading_mode: str = field(default_factory=lambda: os.getenv("TRADING_MODE", "demo"))
 

@@ -92,6 +92,71 @@ trades, forward returns on all classified articles, and costed replay.
 
 ## 3. Stage 1 — News ingestion (`news/fetcher.py`)
 
+### 3.0 Two feeds: the Massive poll and the Alpaca push (v22.3)
+
+Articles reach `fetch_all_news()` two ways:
+
+| Feed | How | When it sees a story |
+|---|---|---|
+| Massive (Benzinga v2 REST) | polled every `NEWS_CYCLE_SECONDS` (10s) | at the first poll after Massive indexes it — on average half an interval late, by construction |
+| Alpaca news WebSocket (`news/alpaca_stream.py`) | pushed; one background thread holds the connection | the moment Alpaca has it |
+
+**Why.** Over 30 days of regular-hours articles (n=1,975), Benzinga's timestamp
+→ our verdict measured p50 7.2s / p90 11.2s / p99 38.9s; ~5s of that is the
+wait for the next poll. A push removes that wait.
+
+**What it is not.** A strategy change. Alpaca's stream mixes providers
+(fiscal.ai, moomoo, …); only `source == "benzinga"` items are kept, so the input
+is the same newsroom the classifier and every measurement were built on. And the
+expected value is small and known: re-labelling 1,236 signals with entry delays
+showed instant vs a 60-MINUTE delay differs by 0.031pp/trade (§ news_cycle in
+CLAUDE.md), and 83% of tradeable-class news since August was published
+pre-market, when seconds cannot matter. It exists to take the latency question
+off the table — and to MEASURE it (below) — not to create an edge.
+
+**How the feeds combine.**
+- Each pushed Benzinga item is converted to the Massive article shape and kept
+  in a 15-minute buffer. Every `fetch_all_news()` merges the buffer after its
+  REST results; **REST wins a tie**, so when both feeds carry an article the
+  cycle behaves exactly as before.
+- **One story is scored once.** Alpaca's docs do not say its `id` is Benzinga's,
+  so the two feeds may carry one story under two ids. `_scored_articles` also
+  records each scored article's URL and headline with the feed that delivered
+  it; an article from the OTHER feed matching either is skipped. Same-feed
+  articles are still judged by id alone, so the poll's own behaviour is
+  unchanged.
+- A push **wakes the news cycle** (`main.NewsCycleWaker`) by pulling the next
+  scheduled run forward — through the scheduler, so `max_instances=1` still
+  holds. A push during a running cycle is remembered and fires the moment it
+  ends; a burst costs one extra cycle, not one each. Pushed articles go through
+  every pre-filter, the same classifier and the same trade gates.
+- Side benefit: while the push is up, a Massive outage no longer blinds the
+  pipeline.
+
+**Failure policy.** The poll never stops, so a dead stream costs latency, never
+coverage — its events are **warnings**, not critical:
+`alpaca_news_unavailable` (402 auth failed / 409 plan lacks news / 410, or HTTP
+401/403 at the handshake — needs a human; retried every 30 min) and
+`alpaca_news_down` (not streaming for 10 min). Network drops reconnect with
+1→60s exponential backoff, reset by any session that lasted a minute; 406
+(connection limit — usually the previous process during a deploy restart) waits
+≥30s. Hostile frames are dropped, never raised. The auth frame carries the API
+secret, so websockets' DEBUG frame logging is pinned off and a non-`wss://` URL
+is refused.
+
+**Measurement.** `news_arrivals` records the first time each feed delivered each
+article (Massive's time includes our poll wait — the question is when we could
+first act). Read it with:
+
+```bash
+python -m analysis.news_latency --days 7     # regular hours only (default)
+```
+
+It pairs articles on id, then URL, then headline and reports which key paired
+them — which settles from data whether Alpaca's ids are Benzinga's. Judge it in
+regular hours only: the poll runs every 60s in the pre-market scan and not at
+all overnight, so an out-of-hours "lead" measures our schedule, not the feed.
+
 ### 3.1 Pre-filters (before any Claude call, in order)
 
 | Filter | Rule | Why |

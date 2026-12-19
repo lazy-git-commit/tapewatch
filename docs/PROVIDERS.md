@@ -146,6 +146,15 @@ and potentially trading the same event twice.
 Ticker cleaning (stripping exchange prefixes, disambiguation digits) is handled
 downstream; return whatever the source gives you.
 
+**Push sources.** A source that pushes (a WebSocket) rather than answers a poll
+fits differently: see `news/alpaca_stream.py` (v22.3). It converts each item to
+the article shape above, keeps it in a short buffer that `fetch_all_news()`
+merges after the polled results, and wakes the news cycle through the scheduler.
+Two things it had to get right, both worth copying: a push feed rarely shares
+the poll's ids, so deduplicate across feeds on URL and headline as well; and if
+the feed carries more providers than your poll, filter to the same one, or you
+have silently widened the strategy's input.
+
 ---
 
 ## Broker

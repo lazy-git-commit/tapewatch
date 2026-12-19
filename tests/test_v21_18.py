@@ -180,6 +180,7 @@ class TestSchedulerSafety:
             def add_job(self, func, trigger=None, id=None, **kw):
                 jobs[id] = {"trigger": trigger, **kw}
             def start(self): pass
+            def add_listener(self, *a, **k): pass   # v22.3 news waker
 
         with patch.object(main, "BackgroundScheduler", _Sched), \
              patch.multiple(cfg, news_cycle_seconds=10, monitor_interval_seconds=5), \
