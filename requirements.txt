@@ -15,17 +15,17 @@ anthropic==0.125.0
 # Offline classifier comparison only (analysis/qwen_eval.py). Alibaba Model
 # Studio speaks the OpenAI protocol, so the OpenAI SDK is the client for it.
 # The live trading path does NOT import this.
-openai==3.72.0
+openai==3.74.1
 
 # Market data & price confirmation
-yfinance==1.8.0
+yfinance==1.9.0
 pandas==3.1.2
 pandas_market_calendars==5.7.2
 
 # Order execution — Trading 212 REST API called directly via requests
 
 # Scheduling
-APScheduler==3.11.3
+APScheduler==3.11.4
 
 # Storage
 psycopg2-binary==2.9.13
